@@ -79,7 +79,7 @@ outcomes = run_many(
 )
 ```
 
-- `run_many` runs any number of requests with bounded concurrency. Each slot is one warm Session holding its own lease set, reopened every `items_per_session` items (default 16). Results come back in caller order; a failed item carries its error code and does not stop the rest.
+- `run_many` runs any number of requests with bounded concurrency. Each slot is one warm Session holding its own lease set, reopened every `items_per_session` items (default 16); item i always runs on slot i % slots, so replays reuse receipts. Results come back in caller order; a failed item carries its error code and does not stop the rest.
 - `askmill.retry.run_validated(session, request, attempts=2, check=fn)` retries complete-but-invalid structured output, appending the schema or `check` errors to the prompt. Each attempt has its own receipt. Incomplete output is not retried.
 - `askmill.quotes.find_quote(quote, source)` keeps a quote only if it occurs verbatim; the only relaxation is that whitespace runs match any whitespace (pass `whitespace="exact"` to turn that off). `verify_quotes(value, source)` checks every `quote` field in a parsed answer.
 - [docs/examples/temporal_activity.py](docs/examples/temporal_activity.py) wraps a batch as a Temporal activity with heartbeats.

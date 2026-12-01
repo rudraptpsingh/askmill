@@ -177,3 +177,56 @@ def test_temporal_activity_example(endpoint, tmp_path, monkeypatch):
                   {"question": "When?", "source": "Rent is due 6 May."}],
     })
     assert [r["status"] for r in rows] == ["completed", "schema_invalid"]
+
+
+def test_non_runner_errors_become_item_errors_and_a_dead_slot_fails_fast(
+    endpoint, tmp_path
+):
+    profile, state = endpoint
+    state.update(runtime="0.40.13", answer='{"answer": "ok"}')
+
+    def boom(value):
+        raise KeyError("bad check")
+
+    outcomes = run_many(
+        profile, [task("a"), task("b")], store=tmp_path / "r",
+        leases=[tmp_path / "l"], check=boom,
+    )
+    assert [o["error"]["code"] for o in outcomes] == ["internal", "internal"]
+    (tmp_path / "q.unsettled").write_text("x")
+    started = time.monotonic()
+    outcomes = run_many(
+        profile, [task("c"), task("d"), task("e")], store=tmp_path / "r",
+        leases=[tmp_path / "q"], acquire_timeout=5,
+    )
+    assert time.monotonic() - started < 2
+    assert {o["error"]["code"] for o in outcomes} == {"cleanup_uncertain"}
+
+
+def test_on_result_failure_stops_all_slots_and_is_raised(endpoint, tmp_path):
+    import pytest
+
+    profile, state = endpoint
+    state.update(runtime="0.40.13", answer='{"answer": "ok"}')
+
+    def cancel(outcome):
+        raise RuntimeError("cancelled")
+
+    with pytest.raises(RuntimeError, match="cancelled"):
+        run_many(profile, [task(str(i)) for i in range(6)], store=tmp_path / "r",
+                 leases=[tmp_path / "a", tmp_path / "b"], on_result=cancel)
+    assert len(state["calls"]) <= 2
+
+
+def test_replay_with_several_slots_reuses_receipts(endpoint, tmp_path):
+    profile, state = endpoint
+    state.update(runtime="0.40.13", answer='{"answer": "ok"}')
+    requests = [task(str(i)) for i in range(5)]
+    leases = [tmp_path / "a", tmp_path / "b"]
+    first = run_many(profile, requests, store=tmp_path / "r", leases=leases)
+    calls = len(state["calls"])
+    again = run_many(profile, requests, store=tmp_path / "r", leases=leases)
+    assert len(state["calls"]) == calls
+    assert [o["result"]["receipt_id"] for o in again] == [
+        o["result"]["receipt_id"] for o in first
+    ]

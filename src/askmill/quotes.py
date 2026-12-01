@@ -36,14 +36,8 @@ def find_quote(quote, source, *, whitespace="whitespace"):
         mode = "whitespace"
     if not found:
         return QuoteMatch(False)
-    if mode == "exact":
-        # Overlapping repeats count too ("e" in "eee" is three).
-        count = sum(
-            1 for i in range(len(source)) if source.startswith(quote, i)
-        )
-    else:
-        count = len(found)
-    return QuoteMatch(True, found[0].start(), found[0].end(), count, mode)
+    # Non-overlapping occurrences, in both modes.
+    return QuoteMatch(True, found[0].start(), found[0].end(), len(found), mode)
 
 
 def verify_quotes(value, source, *, keys=("quote",), whitespace="whitespace"):

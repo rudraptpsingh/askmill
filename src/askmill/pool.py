@@ -3,14 +3,17 @@
 Each slot is one warm Session holding its own lease set. Concurrency equals the
 number of slots, so it can never exceed what the leases allow:
 
-    leases=["/locks/gpu.lock"]                    # one at a time on that device
+    leases=["/locks/gpu.lock"]                         # one at a time on that device
     leases=["/locks/gpu.slot-0", "/locks/gpu.slot-1"]  # two parallel requests
 
-Use the same lease paths in every caller on the host. A slot waits up to
-`acquire_timeout` seconds for a held lease, then reports `busy` for its item.
-A slot closes and reopens its Session every `items_per_session` items, so a long
-run releases the device between chunks. Results come back in caller order; an
-item that fails carries its error code and never stops the others.
+Use the same lease paths in every caller on the host. Item i always runs on slot
+i % slots, so a replay finds its receipts (the lease paths are part of a receipt's
+identity). A slot waits up to `acquire_timeout` seconds for a held lease; if its
+Session cannot open, its remaining items report that error at once. A slot closes
+and reopens its Session every `items_per_session` items, so a long run releases
+the device between chunks. Results come back in caller order; an item that fails
+carries its error code and never stops the others. An exception from `on_result`
+(for example a cancelled Temporal heartbeat) stops every slot and is re-raised.
 """
 
 import json
@@ -31,6 +34,12 @@ def _open(profile, store, lease, acquire_timeout, poll=0.2):
             if error.status != "busy" or time.monotonic() >= deadline:
                 raise
         time.sleep(min(poll, max(0.0, deadline - time.monotonic())))
+
+
+def _error(error):
+    if isinstance(error, RunError):
+        return {"code": error.status, "message": str(error)}
+    return {"code": "internal", "message": f"{type(error).__name__}: {error}"}
 
 
 def run_many(
@@ -58,6 +67,8 @@ def run_many(
         raise ValueError("At least one lease slot is required")
     if items_per_session < 1:
         raise ValueError("items_per_session must be positive")
+    if not 1 <= attempts <= 8:
+        raise ValueError("attempts must be between 1 and 8")
     if isinstance(check, (list, tuple)) and len(check) != len(requests):
         raise ValueError("check list must align with requests")
     slots = [
@@ -65,25 +76,44 @@ def run_many(
     ]
     store = Path(store)
     outcomes = [None] * len(requests)
-    queue = list(range(len(requests)))[::-1]
-    guard = threading.Lock()
-
-    def take():
-        with guard:
-            return queue.pop() if queue else None
+    stop = threading.Event()
+    fatal = []
 
     def finish(outcome):
         outcomes[outcome["index"]] = outcome
         if on_result:
             on_result(outcome)
 
+    def run_one(session, index):
+        request = requests[index]
+        if request.response_schema is None:
+            result = session.run(request)
+            return {"status": result.status, "attempts": 1}, result
+        item_check = check[index] if isinstance(check, (list, tuple)) else check
+        done = run_validated(session, request, attempts=attempts, check=item_check)
+        result = done.result
+        status = result.status
+        if result.complete and done.errors:
+            status = "schema_invalid"
+        return {
+            "status": status,
+            "value": done.value,
+            "errors": done.errors,
+            "attempts": len(done.attempts),
+        }, result
+
     def worker(slot):
-        session, used = None, 0
+        session, used, broken = None, 0, None
         try:
-            while (index := take()) is not None:
-                request = requests[index]
+            for index in range(slot, len(requests), len(slots)):
+                if stop.is_set():
+                    return
                 started = time.monotonic()
                 base = {"index": index, "slot": slot}
+                if broken is not None:
+                    finish({**base, "status": "error", "attempts": 0, "error": broken,
+                            "seconds": 0.0})
+                    continue
                 try:
                     if session is None or used >= items_per_session or (
                         session.worker is None or session.worker.poll() is not None
@@ -91,41 +121,25 @@ def run_many(
                         if session is not None:
                             session.close()
                         session, used = None, 0
-                        session = _open(profile, store, slots[slot], acquire_timeout)
+                        try:
+                            session = _open(
+                                profile, store, slots[slot], acquire_timeout
+                            )
+                        except Exception as error:  # cannot open: fail the slot
+                            broken = _error(error)
+                            raise
                     used += 1
-                    if request.response_schema is not None:
-                        done = run_validated(
-                            session,
-                            request,
-                            attempts=attempts,
-                            check=check[index]
-                            if isinstance(check, (list, tuple))
-                            else check,
-                        )
-                        result = done.result
-                        status = result.status
-                        if result.complete and done.errors:
-                            status = "schema_invalid"
-                        outcome = {
-                            **base,
-                            "status": status,
-                            "value": done.value,
-                            "errors": done.errors,
-                            "attempts": len(done.attempts),
-                        }
-                    else:
-                        result = session.run(request)
-                        outcome = {**base, "status": result.status, "attempts": 1}
+                    fields, result = run_one(session, index)
+                    outcome = {**base, **fields}
                     outcome["result"] = json.loads(result.model_dump_json())
-                except RunError as error:
-                    outcome = {
-                        **base,
-                        "status": "error",
-                        "attempts": 0,
-                        "error": {"code": error.status, "message": str(error)},
-                    }
+                except Exception as error:
+                    outcome = {**base, "status": "error", "attempts": 0,
+                               "error": _error(error)}
                 outcome["seconds"] = round(time.monotonic() - started, 3)
                 finish(outcome)
+        except BaseException as error:
+            fatal.append(error)
+            stop.set()
         finally:
             if session is not None:
                 session.close()
@@ -135,4 +149,6 @@ def run_many(
         thread.start()
     for thread in threads:
         thread.join()
+    if fatal:
+        raise fatal[0]
     return outcomes
