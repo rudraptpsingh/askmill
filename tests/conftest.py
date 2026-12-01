@@ -57,7 +57,11 @@ def endpoint():
                     "done_reason": "stop" if state["complete"] else "length",
                     "eval_count": 1,
                     "message": {
-                        "content": state["answer"],
+                        "content": (
+                            state["answer"](data)
+                            if callable(state["answer"])
+                            else state["answer"]
+                        ),
                         "thinking": state["reasoning"],
                     },
                 }
