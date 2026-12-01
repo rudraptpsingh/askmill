@@ -71,7 +71,8 @@ def test_digest_reports_incomplete_parts(endpoint, tmp_path):
 def test_codex_transcript_collapses_reasoning_runs_and_dedupes_cwd(tmp_path):
     rollout = tmp_path / "rollout.jsonl"
     meta = {"timestamp": "2026-11-03T01:00:00Z", "type": "session_meta", "payload": {"cwd": "/work/Powerlex"}}
-    think = lambda t: {"timestamp": "2026-11-03T01:00:01Z", "type": "response_item", "payload": {"type": "reasoning", "summary": [{"type": "summary_text", "text": f"**{t}**"}]}}
+    def think(t):
+        return {"timestamp": "2026-11-03T01:00:01Z", "type": "response_item", "payload": {"type": "reasoning", "summary": [{"type": "summary_text", "text": f"**{t}**"}]}}
     write_rollout(rollout, [meta, meta, think("Checking A"), think("Checking B"),
                             {"type": "event_msg", "payload": {"type": "agent_message", "message": "Did A and B."}},
                             think("Checking C")])

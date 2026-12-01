@@ -4,7 +4,7 @@ Run local text and vision models from your code, terminal, or coding assistant.
 
 **Early alpha for macOS/Linux (Python 3.10+).** A small shared runner with a Python API, JSON CLI and optional stdio MCP server. Use Ollama for local text/images or an existing MLX-VLM environment for Apple Silicon vision. Model weights are installed separately.
 
-Current inference prerelease: **v0.1.0a6**. The separate offline qualification
+Current inference prerelease: **v0.1.0a9**. The separate offline qualification
 tools are tagged **capacity-preflight-v0.1.0**. Consumers pin and qualify their
 installed versions explicitly; a newer checkout does not upgrade an existing
 launcher, model profile or frozen job.
@@ -62,6 +62,27 @@ with Session(profile, store=".local/receipts", lease="/path/to/shared-gpu.lock")
 For CLI batches use `askmill batch --profile NAME --request batch.json` with `{"schema_version":"askmill.batch.v1","requests":[{"prompt":"first"},{"prompt":"second"}]}`. MCP exposes the same warm path as `run_batch`. Batches contain at most 16 items and one hour of total generation deadlines.
 
 The worker loads the model once per session. Every item freezes actual inputs and commits an integrity-checked receipt atomically. Cache identity includes the worker/runtime versions and transport implementation hash. After closure, a separate integrity-checked settlement receipt records worker reaping, closed lease handles and whether the external request acknowledged termination. It never claims to stop an externally owned server. A result produced before a parent crash may have no settlement receipt; do not infer cleanup from result existence alone. Replaying the same request/profile in the same store reuses a completed item, including an incomplete result; change the request/budget for a fresh attempt. A model process interrupted before commit is retried by the caller. The [synthetic vision example](examples/vision_batch.py) reads a printed 42 twice.
+
+## Many items: pools, retries and quote checks
+
+```python
+from functools import partial
+from askmill.pool import run_many
+from askmill.quotes import find_quote, verify_quotes
+
+outcomes = run_many(
+    profile, requests, store=".local/receipts",
+    leases=["/locks/gpu.lock"],          # one slot per lease set; two paths = two at once
+    acquire_timeout=600,                 # wait for another caller to release the device
+    attempts=2,                          # re-ask once when output is invalid
+    check=[partial(verify_quotes, source=text) for text in sources],
+)
+```
+
+- `run_many` runs any number of requests with bounded concurrency. Each slot is one warm Session holding its own lease set, reopened every `items_per_session` items (default 16); item i always runs on slot i % slots, so replays reuse receipts. Results come back in caller order; a failed item carries its error code and does not stop the rest.
+- `askmill.retry.run_validated(session, request, attempts=2, check=fn)` retries complete-but-invalid structured output, appending the schema or `check` errors to the prompt. Each attempt has its own receipt. Incomplete output is not retried.
+- `askmill.quotes.find_quote(quote, source)` keeps a quote only if it occurs verbatim; the only relaxation is that whitespace runs match any whitespace (pass `whitespace="exact"` to turn that off). `verify_quotes(value, source)` checks every `quote` field in a parsed answer.
+- [docs/examples/temporal_activity.py](docs/examples/temporal_activity.py) wraps a batch as a Temporal activity with heartbeats.
 
 ## Coding assistants
 
